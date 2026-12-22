@@ -59,6 +59,12 @@ export async function resolveGmailAllMailbox(client: ImapFlow): Promise<string> 
 }
 
 export function defaultGmailFilter(): string {
+  const custom = env.gmailFilter();
+  if (custom !== undefined) return custom;
   const a = env.mailAddress();
-  return env.gmailFilter() ?? `from:${a} OR to:${a} OR cc:${a} OR deliveredto:${a}`;
+  const terms = [`from:${a}`, `to:${a}`, `cc:${a}`, `deliveredto:${a}`];
+  for (const own of env.ownAddresses()) {
+    if (own !== a) terms.push(`from:${own}`);
+  }
+  return terms.join(" OR ");
 }

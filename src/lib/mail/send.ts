@@ -5,6 +5,7 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import { env } from "@/lib/env";
 import { db } from "@/lib/supabase/admin";
 import { resolveSentMailbox, withImap } from "@/lib/mail/imap";
+import { safeStorageFilename } from "@/lib/mail/parse";
 import type { Message, Ticket } from "@/lib/types";
 
 export type OutgoingAttachment = { filename: string; contentType: string; content: Buffer };
@@ -15,7 +16,7 @@ export type SendReplyInput = {
   body: string;
   cc?: string[];
   attachments?: OutgoingAttachment[];
-  sentBy: string; // email del agente o "sistema:sla"
+  sentBy: string; // email del agente que aprobó el envío (debe estar en allowed_users)
 };
 
 function escapeHtml(s: string) {
@@ -49,6 +50,11 @@ function smtp() {
  */
 export async function sendReply(input: SendReplyInput): Promise<Message> {
   const { ticket } = input;
+
+  // Candado: nada sale sin un agente humano autorizado (ni cron, ni MCP, ni procesos del sistema)
+  const approver = input.sentBy.trim().toLowerCase();
+  const { data: agent } = await db().from("allowed_users").select("email").eq("email", approver).maybeSingle();
+  if (!agent) throw new Error("Envío bloqueado: requiere aprobación de un agente autorizado");
   const domain = env.mailAddress().split("@")[1];
   const messageId = `<${randomUUID()}@${domain}>`;
 
@@ -120,7 +126,7 @@ export async function sendReply(input: SendReplyInput): Promise<Message> {
       html_body: mail.html,
       sent_at: now,
       mailbox,
-      is_auto: input.sentBy.startsWith("sistema:"),
+      is_auto: false,
       sent_by: input.sentBy,
       classified_at: now,
     })
@@ -130,20 +136,22 @@ export async function sendReply(input: SendReplyInput): Promise<Message> {
 
   if (input.attachments?.length) {
     for (const a of input.attachments) {
-      const path = `${ticket.id}/${msg.id}/${a.filename}`;
+      const path = `${ticket.id}/${msg.id}/${safeStorageFilename(a.filename)}`;
       const up = await db().storage.from("attachments").upload(path, a.content, {
         contentType: a.contentType,
         upsert: true,
       });
-      if (!up.error) {
-        await db().from("attachments").insert({
-          message_id: msg.id,
-          filename: a.filename,
-          content_type: a.contentType,
-          size_bytes: a.content.length,
-          storage_path: path,
-        });
+      if (up.error) {
+        console.error("Error subiendo adjunto saliente", path, up.error.message);
+        continue;
       }
+      await db().from("attachments").insert({
+        message_id: msg.id,
+        filename: a.filename,
+        content_type: a.contentType,
+        size_bytes: a.content.length,
+        storage_path: path,
+      });
     }
   }
 

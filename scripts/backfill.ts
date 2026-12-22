@@ -8,7 +8,7 @@
  * Corre en su computador (sin límite de tiempo de Vercel). Se puede interrumpir y
  * volver a lanzar: retoma desde el último UID guardado y no duplica mensajes.
  */
-import { syncAll, relinkOrphans } from "@/lib/mail/sync";
+import { syncAll, relinkOrphans, ticketsFromOrphans } from "@/lib/mail/sync";
 import { triagePending } from "@/lib/ai";
 import { getSettings } from "@/lib/settings";
 import { env } from "@/lib/env";
@@ -20,7 +20,7 @@ const CONCURRENCY = Number(process.env.TRIAGE_CONCURRENCY ?? 4);
 
 async function main() {
   const settings = await getSettings();
-  console.log(`SLA activo para vencimientos desde ${settings.sla_start_date}. Envío automático: ${settings.sla_auto_send}`);
+  console.log(`Ventana SLA ${settings.sla_lookback_days} días. Nada se envía sin aprobación humana; este script solo lee correos.`);
 
   if (!onlyTriage) {
     console.log("== Descargando correos ==");
@@ -46,6 +46,8 @@ async function main() {
     }
     const linked = await relinkOrphans(settings.sla_business_days, 5000);
     console.log(`  respuestas huérfanas re-enlazadas: ${linked}`);
+    const fromOrphans = await ticketsFromOrphans(settings.sla_business_days, 10000);
+    console.log(`  correos iniciados por nosotros → tickets nuevos: ${fromOrphans.created}, unidos a existentes: ${fromOrphans.linked}`);
   }
 
   if (!onlySync) {

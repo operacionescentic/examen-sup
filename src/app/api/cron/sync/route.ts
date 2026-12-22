@@ -19,7 +19,7 @@ async function handle(req: Request) {
   }
   const started = Date.now();
   const result = await withJobLock("sync", 120, async () => {
-    const mail = await syncAll({ budgetMs: 30_000, maxPerMailbox: 100 });
+    const mail = await syncAll({ budgetMs: env.aiEnabled() ? 30_000 : 45_000, maxPerMailbox: 100 });
     if (!env.aiEnabled()) return { mail, ai: { skipped: "AI_PROVIDER=none: el trabajo de IA lo hace Claude Code vía MCP" } };
     const ai = await classifyPending(started + 50_000);
     // Tickets históricos pendientes de revisión (la importación masiva se hace con scripts/backfill.ts)

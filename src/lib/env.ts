@@ -8,12 +8,13 @@ function req(name: string): string {
 
 export const env = {
   supabaseUrl: () => req("NEXT_PUBLIC_SUPABASE_URL"),
-  supabaseAnonKey: () => req("NEXT_PUBLIC_SUPABASE_ANON_KEY"),
-  supabaseServiceKey: () => req("SUPABASE_SERVICE_ROLE_KEY"),
+  supabaseAnonKey: () =>
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || req("NEXT_PUBLIC_SUPABASE_ANON_KEY"),
+  supabaseServiceKey: () => process.env.SUPABASE_SECRET_KEY || req("SUPABASE_SERVICE_ROLE_KEY"),
 
   mailAddress: () => req("MAIL_ADDRESS").toLowerCase(),
-  mailFromName: () => process.env.MAIL_FROM_NAME ?? "Exámenes CENTIC",
-  mailUser: () => process.env.MAIL_USER ?? req("MAIL_ADDRESS"),
+  mailFromName: () => process.env.MAIL_FROM_NAME || "Exámenes CENTIC",
+  mailUser: () => process.env.MAIL_USER || req("MAIL_ADDRESS"),
   mailPassword: () => req("MAIL_PASSWORD"),
 
   imapHost: () => req("IMAP_HOST"),
@@ -30,12 +31,19 @@ export const env = {
 
   // ---- Gmail (opcional): cuenta que ha venido gestionando el buzón ----
   gmailUser: () => process.env.GMAIL_USER?.toLowerCase(),
-  gmailAppPassword: () => process.env.GMAIL_APP_PASSWORD,
+  // Google la muestra como "abcd efgh ijkl mnop": se quitan los espacios
+  gmailAppPassword: () => process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, ""),
   /** Carpeta a leer. Por defecto se detecta "Todos" (\All). */
   gmailMailbox: () => process.env.GMAIL_MAILBOX,
   /** Filtro de búsqueda Gmail (X-GM-RAW). Por defecto: todo lo que sea de/para MAIL_ADDRESS. */
   gmailFilter: () => process.env.GMAIL_FILTER,
 
+  /** Dominios internos: correos a estas direcciones no crean tickets. */
+  internalDomains: (): string[] =>
+    (process.env.INTERNAL_DOMAINS ?? "centicsas.com.co,centicsas.com")
+      .split(",")
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean),
   /** Direcciones "nuestras": lo que salga de ellas es respuesta (salida), no solicitud. */
   ownAddresses: (): string[] => {
     const list = [

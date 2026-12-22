@@ -55,8 +55,9 @@ export async function applyTriage(ticketId: number, r: Triage, actor: string) {
   const t = ticket as Ticket;
   const lastMsgAt = (last?.[0]?.sent_at as string | undefined) ?? new Date().toISOString();
 
+  // Voucher enviado = Entregado (si hay algo pendiente, queda con needs_attention)
   const status =
-    r.state === "entregado" && !r.needs_reply
+    r.delivered || r.state === "entregado"
       ? "entregado"
       : r.state === "sin_accion"
         ? "cerrado"

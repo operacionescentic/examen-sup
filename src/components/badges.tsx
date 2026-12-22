@@ -26,6 +26,15 @@ export function SentimentBadge({ sentiment }: { sentiment: Sentiment }) {
   );
 }
 
+export function SuperGraveBadge({ intent }: { intent: string | null }) {
+  if (intent !== "reclamo_legal") return null;
+  return (
+    <span className="badge bg-red-700 font-bold text-white" title="PQR, derecho de petición, Superintendencia o acciones legales">
+      🚨 SUPER GRAVE
+    </span>
+  );
+}
+
 export function SlaBadge({ elapsed, total, delivered }: { elapsed: number; total: number; delivered: boolean }) {
   if (delivered) return <span className="badge bg-emerald-50 text-emerald-700">✓ entregado</span>;
   const cls =

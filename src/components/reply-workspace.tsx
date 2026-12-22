@@ -51,7 +51,7 @@ export function ReplyWorkspace(props: {
             {latest.escalate && (
               <div className="rounded-md bg-red-50 p-2 text-xs font-medium text-red-700">⚠ Se recomienda escalar este caso</div>
             )}
-            <p className="whitespace-pre-wrap text-xs text-slate-600">{latest.analysis}</p>
+            <p className="whitespace-pre-wrap text-xs text-slate-600 [overflow-wrap:anywhere]">{latest.analysis}</p>
             <div className="space-y-2">
               {latest.options.map((o, i) => (
                 <button
@@ -73,7 +73,7 @@ export function ReplyWorkspace(props: {
                     {latest.recommended_index === i && <span className="badge bg-emerald-100 text-emerald-800">recomendada</span>}
                   </div>
                   <div className="text-slate-500">{o.tone}</div>
-                  <div className="mt-1 line-clamp-3 whitespace-pre-wrap text-slate-600">{o.body}</div>
+                  <div className="mt-1 line-clamp-3 whitespace-pre-wrap text-slate-600 [overflow-wrap:anywhere]">{o.body}</div>
                 </button>
               ))}
             </div>

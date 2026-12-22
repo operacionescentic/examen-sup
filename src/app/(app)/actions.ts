@@ -25,7 +25,10 @@ export async function syncNow() {
   await requireAgent();
   const started = Date.now();
   const res = await withJobLock("sync", 120, async () => {
-    const mail = await syncAll({ budgetMs: 25_000 });
+    const mail = await syncAll({
+      budgetMs: env.aiEnabled() ? 35_000 : 45_000,
+      maxPerMailbox: 100,
+    });
     if (env.aiEnabled()) await classifyPending(started + 50_000, 5);
     return mail;
   });
@@ -113,7 +116,30 @@ export async function sendWaitNowAction(ticketId: number) {
   if (ticket.wait_sent_at) return { error: "El correo de espera ya fue enviado" };
   await sendWaitEmail(ticket, agent.email);
   revalidatePath(`/tickets/${ticketId}`);
+  revalidatePath("/");
   return { ok: true };
+}
+
+/** Envío del correo de espera a varios tickets, aprobado por el agente en la cola. */
+export async function sendWaitBulkAction(ticketIds: number[]) {
+  const agent = await requireAgent();
+  const ids = [...new Set(ticketIds)].slice(0, 20); // ~2 s por correo: cabe en 60 s
+  const { data } = await db().from("tickets").select("*").in("id", ids);
+  const result = { sent: 0, skipped: 0, errors: [] as string[] };
+  for (const t of (data ?? []) as Ticket[]) {
+    if (t.wait_sent_at || t.delivered_at) {
+      result.skipped++;
+      continue;
+    }
+    try {
+      if (await sendWaitEmail(t, agent.email)) result.sent++;
+      else result.skipped++;
+    } catch (e) {
+      result.errors.push(`#${t.id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  revalidatePath("/");
+  return result;
 }
 
 export async function generateSuggestionsAction(ticketId: number, instructions?: string) {
@@ -150,11 +176,13 @@ export async function saveSettingsAction(formData: FormData) {
   await setSetting("signature", String(formData.get("signature") ?? ""));
   const days = Math.max(1, Math.min(60, Number(formData.get("sla_business_days") || 10)));
   await setSetting("sla_business_days", days);
-  await setSetting("sla_auto_send", formData.get("sla_auto_send") === "on");
   await setSetting("sla_skip_angry", formData.get("sla_skip_angry") === "on");
-  const start = String(formData.get("sla_start_date") ?? "");
-  if (/^\d{4}-\d{2}-\d{2}$/.test(start)) await setSetting("sla_start_date", start);
+  const lookback = Math.max(7, Math.min(365, Number(formData.get("sla_lookback_days") || 60)));
+  await setSetting("sla_lookback_days", lookback);
+  const blocked = formData.get("blocked_senders");
+  if (blocked !== null) await setSetting("blocked_senders", String(blocked));
   revalidatePath("/ajustes");
+  revalidatePath("/");
 }
 
 export async function saveTemplateAction(formData: FormData) {
@@ -195,8 +223,8 @@ export async function addUserAction(formData: FormData) {
 
 export async function removeUserAction(formData: FormData) {
   const admin = await requireAdmin();
-  const email = String(formData.get("email"));
-  if (email === admin.email) return;
+  const email = String(formData.get("email") ?? "").trim().toLowerCase();
+  if (!email || email === admin.email) return;
   await db().from("allowed_users").delete().eq("email", email);
   revalidatePath("/ajustes");
 }

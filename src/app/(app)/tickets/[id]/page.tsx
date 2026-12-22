@@ -5,7 +5,7 @@ import { listTemplates, render, replySubject, templateVars } from "@/lib/templat
 import { stripQuoted } from "@/lib/mail/parse";
 import { businessDaysBetween, formatDateEs, toBogotaDate, todayBogota } from "@/lib/business-days";
 import { env } from "@/lib/env";
-import { SentimentBadge, SlaBadge, StatusBadge } from "@/components/badges";
+import { SentimentBadge, SlaBadge, StatusBadge, SuperGraveBadge } from "@/components/badges";
 import { TicketActions } from "@/components/ticket-actions";
 import { ReplyWorkspace } from "@/components/reply-workspace";
 
@@ -18,7 +18,9 @@ function fmt(iso: string) {
 
 export default async function TicketPage({ params }: PageProps<"/tickets/[id]">) {
   const { id } = await params;
-  const detail = await getTicketDetail(Number(id));
+  const ticketId = Number(id);
+  if (!Number.isInteger(ticketId) || ticketId <= 0) notFound();
+  const detail = await getTicketDetail(ticketId);
   if (!detail) notFound();
   const { ticket, messages, attachments, suggestions } = detail;
   const [settings, templates] = await Promise.all([getSettings(), listTemplates()]);
@@ -26,13 +28,13 @@ export default async function TicketPage({ params }: PageProps<"/tickets/[id]">)
   const elapsed = businessDaysBetween(toBogotaDate(new Date(ticket.requested_at)), todayBogota());
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[1fr_420px]">
-      <section className="space-y-4">
+    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_420px]">
+      <section className="min-w-0 space-y-4">
         <div className="card p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-slate-400">Ticket #{ticket.id}</div>
-              <h1 className="text-lg font-semibold">{ticket.subject || "(sin asunto)"}</h1>
+              <h1 className="text-lg font-semibold [overflow-wrap:anywhere]">{ticket.subject || "(sin asunto)"}</h1>
               <div className="text-sm text-slate-600">
                 {ticket.requester_name ? `${ticket.requester_name} · ` : ""}
                 {ticket.requester_email}
@@ -40,6 +42,7 @@ export default async function TicketPage({ params }: PageProps<"/tickets/[id]">)
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge status={ticket.status} />
+              <SuperGraveBadge intent={ticket.intent} />
               <SentimentBadge sentiment={ticket.sentiment} />
               <SlaBadge elapsed={elapsed} total={settings.sla_business_days} delivered={!!ticket.delivered_at} />
             </div>
@@ -63,7 +66,7 @@ export default async function TicketPage({ params }: PageProps<"/tickets/[id]">)
             </div>
           </dl>
           {ticket.triage && (
-            <div className="mt-3 rounded-md border border-violet-200 bg-violet-50 p-2 text-xs text-violet-900">
+            <div className="mt-3 rounded-md border border-violet-200 bg-violet-50 p-2 text-xs text-violet-900 [overflow-wrap:anywhere]">
               <strong>Revisión IA del histórico:</strong> {ticket.triage.state.replace("_", " ")}
               {ticket.triage.delivery_evidence && <> · {ticket.triage.delivery_evidence}</>}
               <div className="text-violet-700">{ticket.triage.reason}</div>
@@ -98,11 +101,11 @@ export default async function TicketPage({ params }: PageProps<"/tickets/[id]">)
                 </span>
                 <time>{fmt(m.sent_at)}</time>
               </header>
-              <div className="whitespace-pre-wrap break-words text-sm">{clean || "(sin texto)"}</div>
+              <div className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{clean || "(sin texto)"}</div>
               {clean.length < m.text_body.length - 20 && (
                 <details className="mt-2 text-xs text-slate-500">
                   <summary className="cursor-pointer">Ver mensaje completo</summary>
-                  <div className="mt-2 whitespace-pre-wrap break-words">{m.text_body}</div>
+                  <div className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text_body}</div>
                 </details>
               )}
               {files.length > 0 && (

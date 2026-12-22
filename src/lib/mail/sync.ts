@@ -10,12 +10,13 @@ import {
   withImap,
   type Account,
 } from "@/lib/mail/imap";
-import { normalizeSubject, parseEmail, type ParsedEmail } from "@/lib/mail/parse";
+import { normalizeSubject, parseEmail, safeStorageFilename, type ParsedEmail } from "@/lib/mail/parse";
 import { addBusinessDays, toBogotaDate } from "@/lib/business-days";
 import { getSettings } from "@/lib/settings";
+import { isBlockedSender, looksLikeBulkMail, parseBlockList } from "@/lib/mail/filters";
 
 const THREAD_WINDOW_DAYS = 90;
-const FETCH_CHUNK = 25;
+const FETCH_CHUNK = 10;
 
 export type SyncReport = {
   source: string;
@@ -36,7 +37,7 @@ export type SyncOptions = {
   onProgress?: (r: SyncReport) => void;
 };
 
-type Ctx = { deadline: number; slaDays: number; own: Set<string> };
+type Ctx = { deadline: number; slaDays: number; own: Set<string>; blocked: string[] };
 
 // ---------------------------------------------------------------------------
 // Hilos
@@ -54,6 +55,37 @@ async function findTicketByReferences(p: ParsedEmail): Promise<number | null> {
   return (data?.[0]?.ticket_id as number | undefined) ?? null;
 }
 
+/**
+ * Direcciones equivalentes del mismo usuario en subdominios de la misma organización:
+ * afperdomo1@latam.stefanini.com ↔ afperdomo1@stefanini.com. Devuelve las variantes exactas
+ * y un patrón ilike para subdominios del dominio base.
+ */
+export function addressVariants(email: string): { exact: string[]; pattern: string | null } {
+  const lower = email.trim().toLowerCase();
+  const [local, domain] = lower.split("@");
+  if (!local || !domain) return { exact: [lower], pattern: null };
+  const labels = domain.split(".");
+  // Conserva el dominio registrable: 2 etiquetas (stefanini.com) o 3 con TLD compuesto (centicsas.com.co)
+  const min = /\.(com|net|org|edu|gov|co|mil)\.[a-z]{2}$/.test(domain) ? 3 : 2;
+  const exact = new Set([lower]);
+  for (let i = 1; labels.length - i >= min; i++) exact.add(`${local}@${labels.slice(i).join(".")}`);
+  const base = labels.slice(Math.max(0, labels.length - min)).join(".");
+  // Proveedores públicos (gmail.com, hotmail.com…) no tienen subdominios de usuario: basta la dirección exacta
+  if (labels.length === min && /^(gmail|googlemail|hotmail|outlook|live|yahoo|icloud|msn)\./.test(domain)) {
+    return { exact: [...exact], pattern: null };
+  }
+  const esc = (x: string) => x.replace(/[\\%_]/g, (c) => `\\${c}`);
+  return { exact: [...exact], pattern: `${esc(local)}@%.${esc(base)}` };
+}
+
+/** Filtro PostgREST: requester_email es alguna variante de la dirección. */
+function requesterFilter(email: string) {
+  const { exact, pattern } = addressVariants(email);
+  const parts = [`requester_email.in.(${exact.map((e) => `"${e}"`).join(",")})`];
+  if (pattern) parts.push(`requester_email.ilike.${pattern}`);
+  return parts.join(",");
+}
+
 /** Mismo solicitante + mismo asunto normalizado, cerca en el tiempo (relativo a la fecha del correo). */
 async function findTicketBySubject(email: string, subject: string, at: Date): Promise<number | null> {
   const norm = normalizeSubject(subject);
@@ -63,13 +95,76 @@ async function findTicketBySubject(email: string, subject: string, at: Date): Pr
   const { data } = await db()
     .from("tickets")
     .select("id")
-    .eq("requester_email", email)
+    .or(requesterFilter(email))
     .eq("normalized_subject", norm)
     .gte("last_message_at", from)
     .lte("requested_at", to)
     .order("last_message_at", { ascending: false })
     .limit(1);
   return (data?.[0]?.id as number | undefined) ?? null;
+}
+
+/**
+ * Correo NUESTRO que no responde a un hilo (asunto nuevo, a veces otra dirección del mismo cliente):
+ * se asocia al ticket vigente más reciente de ese destinatario. Primero los pendientes, luego entregados.
+ */
+async function findOpenTicketByRecipient(email: string, at: Date): Promise<number | null> {
+  const from = new Date(at.getTime() - THREAD_WINDOW_DAYS * 86400000).toISOString();
+  for (const statuses of [["abierto", "en_proceso"], ["entregado"]]) {
+    const { data } = await db()
+      .from("tickets")
+      .select("id")
+      .or(requesterFilter(email))
+      .in("status", statuses)
+      .lte("requested_at", at.toISOString())
+      .gte("last_message_at", from)
+      .order("last_message_at", { ascending: false })
+      .limit(1);
+    const id = data?.[0]?.id as number | undefined;
+    if (id) return id;
+  }
+  return null;
+}
+
+/** Destinatario externo real de un correo nuestro (ni propio, ni interno, ni de sistema). */
+function externalRecipient(emails: string[], own: Set<string>): string | undefined {
+  const internal = env.internalDomains();
+  return emails
+    .map((e) => e.toLowerCase())
+    .find((e) => {
+      const domain = e.split("@")[1] ?? "";
+      return (
+        !own.has(e) &&
+        !internal.some((d) => domain === d || domain.endsWith(`.${d}`)) &&
+        !/(^|\.)google\.com$|googlemail\.com$/.test(domain) &&
+        !/(^|\.)bounces\./.test(domain) &&
+        !/^(no-?reply|noreply|mailer-daemon|postmaster|bounce([+-].*)?|bounces([+-].*)?)@/.test(e)
+      );
+    });
+}
+
+/** Ticket para un correo saliente: hilo por cabeceras → mismo asunto → ticket vigente del destinatario. */
+async function ticketForOutbound(
+  refs: { inReplyTo: string | null; references: string[] },
+  to: string[],
+  subject: string,
+  at: Date,
+  own: Set<string>,
+): Promise<number | null> {
+  const ids = [refs.inReplyTo, ...refs.references].filter(Boolean) as string[];
+  if (ids.length) {
+    const { data } = await db()
+      .from("messages")
+      .select("ticket_id")
+      .in("message_id", ids.slice(-30))
+      .not("ticket_id", "is", null)
+      .limit(1);
+    const hit = data?.[0]?.ticket_id as number | undefined;
+    if (hit) return hit;
+  }
+  const recipient = externalRecipient(to, own);
+  if (!recipient) return null;
+  return (await findTicketBySubject(recipient, subject, at)) ?? (await findOpenTicketByRecipient(recipient, at));
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +180,7 @@ async function storeAttachments(ticketId: number | null, messageDbId: number, p:
   for (const a of p.attachments) {
     let path: string | null = null;
     if (keepFiles) {
-      const safe = a.filename.replace(/[^\w.\-() ]+/g, "_").slice(0, 120) || "adjunto";
+      const safe = safeStorageFilename(a.filename);
       path = `${ticketId ?? "huerfanos"}/${messageDbId}/${safe}`;
       const up = await db().storage.from("attachments").upload(path, a.content, {
         contentType: a.contentType,
@@ -128,7 +223,7 @@ async function insertMessage(
       cc_emails: p.cc.map((a) => a.email),
       subject: p.subject,
       text_body: p.text,
-      html_body: p.html,
+      html_body: null, // no se guarda: ~30 KB/correo y la app muestra texto (el HTML ya se convirtió a text_body)
       sent_at: p.date.toISOString(),
       mailbox: source,
       imap_uid: uid,
@@ -149,7 +244,7 @@ async function insertMessage(
 /** Recalcula fechas y banderas del ticket a partir de sus mensajes (necesario cuando llegan fuera de orden). */
 export async function recomputeTicket(ticketId: number, slaDays: number) {
   const [{ data: t }, { data: msgs }] = await Promise.all([
-    db().from("tickets").select("requested_at, wait_sent_at, status").eq("id", ticketId).single(),
+    db().from("tickets").select("requested_at, wait_sent_at, status, imported, triaged_at").eq("id", ticketId).single(),
     db()
       .from("messages")
       .select("direction, sent_at, is_auto")
@@ -169,8 +264,10 @@ export async function recomputeTicket(ticketId: number, slaDays: number) {
     last_inbound_at: lastIn?.sent_at ?? null,
   };
   if (!t.wait_sent_at) patch.due_date = addBusinessDays(toBogotaDate(new Date(requestedAt)), slaDays);
+  if (t.status !== "cerrado") patch.needs_attention = last.direction === "in";
   if (t.status === "abierto" || t.status === "en_proceso") {
-    patch.needs_attention = last.direction === "in";
+    // Importados sin triage: estado provisional según quién habló último
+    if (t.imported && !t.triaged_at) patch.status = last.direction === "out" ? "en_proceso" : "abierto";
   }
   await db().from("tickets").update(patch).eq("id", ticketId);
 }
@@ -180,12 +277,15 @@ async function ingest(p: ParsedEmail, source: string, uid: number, ctx: Ctx) {
   const historic = isHistoric(p);
 
   if (outbound) {
-    // Respuesta nuestra: al hilo existente; si aún no existe, queda huérfana y se re-enlaza luego
-    let ticketId = await findTicketByReferences(p);
-    if (!ticketId) {
-      const to = p.to.find((a) => !ctx.own.has(a.email))?.email;
-      if (to) ticketId = await findTicketBySubject(to, p.subject, p.date);
-    }
+    // Respuesta nuestra: al hilo existente o al ticket vigente del destinatario (aunque el asunto o
+    // el subdominio cambien); si no hay ninguno, queda huérfana y ticketsFromOrphans la convierte en ticket
+    const ticketId = await ticketForOutbound(
+      p,
+      [...p.to, ...p.cc].map((a) => a.email),
+      p.subject,
+      p.date,
+      ctx.own,
+    );
     const msgId = await insertMessage(ticketId, "out", p, source, uid);
     if (!msgId) return { inserted: false, newTicket: false, ticketId };
     await storeAttachments(ticketId, msgId, p);
@@ -193,11 +293,16 @@ async function ingest(p: ParsedEmail, source: string, uid: number, ctx: Ctx) {
     return { inserted: true, newTicket: false, ticketId };
   }
 
+  // Remitente bloqueado (publicidad conocida): no se guarda ni crea ticket
+  if (isBlockedSender(p.from.email, ctx.blocked)) return { inserted: false, newTicket: false, ticketId: null };
+
   let ticketId = (await findTicketByReferences(p)) ?? (await findTicketBySubject(p.from.email, p.subject, p.date));
   let newTicket = false;
 
   if (!ticketId) {
     if (p.isAuto) return { inserted: false, newTicket: false, ticketId: null }; // rebotes/autorespuestas sueltas
+    // Publicidad (texto de baja de suscripción y no es una solicitud): no abre ticket
+    if (looksLikeBulkMail(p.text)) return { inserted: false, newTicket: false, ticketId: null };
     const { data, error } = await db()
       .from("tickets")
       .insert({
@@ -225,7 +330,8 @@ async function ingest(p: ParsedEmail, source: string, uid: number, ctx: Ctx) {
   if (!newTicket && !p.isAuto && !historic) {
     // Correo nuevo en vivo sobre un ticket existente: reabre si estaba cerrado/entregado
     const { data: t } = await db().from("tickets").select("status").eq("id", ticketId).single();
-    if (t && (t.status === "cerrado" || t.status === "entregado")) {
+    // Cerrado → se reabre. Entregado sigue entregado (recompute marca needs_attention).
+    if (t && t.status === "cerrado") {
       await db().from("tickets").update({ status: "en_proceso", closed_at: null }).eq("id", ticketId);
     }
   }
@@ -237,25 +343,23 @@ async function ingest(p: ParsedEmail, source: string, uid: number, ctx: Ctx) {
 export async function relinkOrphans(slaDays: number, limit = 200) {
   const { data } = await db()
     .from("messages")
-    .select("id, in_reply_to, references_ids, to_emails, subject, sent_at")
+    .select("id, in_reply_to, references_ids, to_emails, cc_emails, subject, sent_at")
     .is("ticket_id", null)
+    .order("created_at", { ascending: false }) // los más nuevos primero: los irrecuperables no bloquean
     .limit(limit);
+  const own = new Set(env.ownAddresses());
   let linked = 0;
   for (const m of data ?? []) {
-    const refs = [m.in_reply_to, ...(m.references_ids ?? [])].filter(Boolean) as string[];
-    let ticketId: number | null = null;
-    if (refs.length) {
-      const { data: hit } = await db()
-        .from("messages")
-        .select("ticket_id")
-        .in("message_id", refs.slice(-30))
-        .not("ticket_id", "is", null)
-        .limit(1);
-      ticketId = (hit?.[0]?.ticket_id as number | undefined) ?? null;
-    }
-    if (!ticketId && m.to_emails?.[0]) {
-      ticketId = await findTicketBySubject(m.to_emails[0], m.subject, new Date(m.sent_at));
-    }
+    const recipients = [...(m.to_emails ?? []), ...(m.cc_emails ?? [])];
+    const hasRefs = !!(m.in_reply_to || (m.references_ids as string[] | null)?.length);
+    if (!hasRefs && !externalRecipient(recipients, own)) continue;
+    const ticketId = await ticketForOutbound(
+      { inReplyTo: m.in_reply_to, references: m.references_ids ?? [] },
+      recipients,
+      m.subject,
+      new Date(m.sent_at),
+      own,
+    );
     if (ticketId) {
       await db().from("messages").update({ ticket_id: ticketId }).eq("id", m.id);
       await recomputeTicket(ticketId, slaDays);
@@ -263,6 +367,63 @@ export async function relinkOrphans(slaDays: number, limit = 200) {
     }
   }
   return linked;
+}
+
+/**
+ * Correos que NOSOTROS iniciamos (p.ej. "Programación examen") y que siguen sin ticket
+ * tras re-enlazar: se convierte en ticket con el destinatario como solicitante.
+ * Solo huérfanos con más de 1 hora (Gmail "Todos" trae recibidos y enviados en orden, así que el
+ * original ya debería estar). Se ignoran destinatarios internos y direcciones de sistema.
+ */
+export async function ticketsFromOrphans(slaDays: number, limit = 1000) {
+  const own = new Set(env.ownAddresses());
+  const blocked = parseBlockList((await getSettings()).blocked_senders);
+  const cutoff = new Date(Date.now() - 3600_000).toISOString();
+  const { data } = await db()
+    .from("messages")
+    .select("id, to_emails, cc_emails, subject, sent_at")
+    .is("ticket_id", null)
+    .eq("direction", "out")
+    .eq("is_auto", false) // autorespuestas nuestras (p.ej. a notificaciones) no abren ticket
+    .lt("sent_at", cutoff)
+    // Los más nuevos primero: los huérfanos irrecuperables (internos) no bloquean la cola
+    .order("sent_at", { ascending: false })
+    .limit(limit);
+
+  let created = 0;
+  let linked = 0;
+  for (const m of data ?? []) {
+    const to = externalRecipient([...((m.to_emails as string[]) ?? []), ...((m.cc_emails as string[]) ?? [])], own);
+    if (!to || isBlockedSender(to, blocked)) continue;
+    const at = new Date(m.sent_at as string);
+    let ticketId = (await findTicketBySubject(to, m.subject as string, at)) ?? (await findOpenTicketByRecipient(to, at));
+    if (!ticketId) {
+      const historic = at.getTime() < Date.now() - env.historicDays() * 86400000;
+      const { data: t, error } = await db()
+        .from("tickets")
+        .insert({
+          requester_email: to,
+          subject: m.subject,
+          normalized_subject: normalizeSubject(m.subject as string),
+          status: "en_proceso",
+          needs_attention: false,
+          requested_at: at.toISOString(),
+          due_date: addBusinessDays(toBogotaDate(at), slaDays),
+          last_message_at: at.toISOString(),
+          imported: historic,
+        })
+        .select("id")
+        .single();
+      if (error) throw error;
+      ticketId = t.id as number;
+      created++;
+    } else {
+      linked++;
+    }
+    await db().from("messages").update({ ticket_id: ticketId }).eq("id", m.id);
+    await recomputeTicket(ticketId, slaDays);
+  }
+  return { created, linked };
 }
 
 // ---------------------------------------------------------------------------
@@ -310,13 +471,14 @@ async function syncSource(client: ImapFlow, src: Source, ctx: Ctx, opts: SyncOpt
     report.remaining = found.length;
 
     const saveCursor = async (uid: number) => {
-      await db().from("sync_state").upsert({
+      const { error } = await db().from("sync_state").upsert({
         mailbox: stateKey,
         uid_validity: uidValidity,
         last_uid: uid,
         last_run_at: new Date().toISOString(),
         last_error: null,
       });
+      if (error) throw new Error(`Error guardando sync_state: ${error.message}`);
     };
 
     for (let i = 0; i < batch.length; i += FETCH_CHUNK) {
@@ -329,7 +491,13 @@ async function syncSource(client: ImapFlow, src: Source, ctx: Ctx, opts: SyncOpt
       }
       downloaded.sort((a, b) => a.uid - b.uid);
 
+      let processedUid: number | null = null;
+      let timedOut = false;
       for (const { uid, source } of downloaded) {
+        if (Date.now() > ctx.deadline) {
+          timedOut = true;
+          break;
+        }
         report.fetched++;
         const parsed = await parseEmail(source, `${stateKey}-${uidValidity}-${uid}`);
         const { data: exists } = await db().from("messages").select("id").eq("message_id", parsed.messageId).maybeSingle();
@@ -342,10 +510,13 @@ async function syncSource(client: ImapFlow, src: Source, ctx: Ctx, opts: SyncOpt
           if (r.newTicket) report.newTickets++;
         }
         report.remaining--;
+        processedUid = uid;
       }
-      // Avanza el cursor al final del bloque: si se corta por tiempo, retoma aquí
-      await saveCursor(chunk.at(-1)!);
+      // Avanza el cursor hasta lo realmente procesado; si completó el bloque, incluye UIDs vacíos/expungidos del rango
+      if (!timedOut) await saveCursor(chunk.at(-1)!);
+      else if (processedUid !== null) await saveCursor(processedUid);
       opts.onProgress?.(report);
+      if (timedOut) break;
     }
     if (batch.length === 0) await saveCursor(lastUid);
   } catch (e) {
@@ -366,16 +537,26 @@ export async function syncAll(opts: SyncOptions = {}): Promise<SyncReport[]> {
     deadline: Date.now() + (opts.budgetMs ?? 45_000),
     slaDays: settings.sla_business_days,
     own: new Set(env.ownAddresses()),
+    blocked: parseBlockList(settings.blocked_senders),
   };
   const reports: SyncReport[] = [];
   const byAccount = new Map<Account, Source[]>();
   for (const s of sources()) byAccount.set(s.account, [...(byAccount.get(s.account) ?? []), s]);
 
   for (const [account, list] of byAccount) {
+    if (Date.now() > ctx.deadline) {
+      for (const src of list) {
+        reports.push({ source: src.key, fetched: 0, inserted: 0, newTickets: 0, skipped: 0, remaining: 1 });
+      }
+      continue;
+    }
     try {
       await withImap(async (client) => {
         for (const src of list) {
-          if (Date.now() > ctx.deadline) break;
+          if (Date.now() > ctx.deadline) {
+            reports.push({ source: src.key, fetched: 0, inserted: 0, newTickets: 0, skipped: 0, remaining: 1 });
+            continue;
+          }
           reports.push(await syncSource(client, src, ctx, opts));
         }
       }, account);
@@ -392,5 +573,7 @@ export async function syncAll(opts: SyncOptions = {}): Promise<SyncReport[]> {
     }
   }
   await relinkOrphans(ctx.slaDays);
+  if (Date.now() < ctx.deadline) await ticketsFromOrphans(ctx.slaDays, 50);
+  await db().rpc("auto_triage_rules"); // reglas deterministas (código de voucher, newsletters, automáticos)
   return reports;
 }

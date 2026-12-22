@@ -61,25 +61,31 @@ export default async function SettingsPage() {
           Firma
           <textarea name="signature" defaultValue={settings.signature} rows={4} className="input mt-1 font-mono text-xs" />
         </label>
+        <label className="block text-sm">
+          Remitentes bloqueados (publicidad): un dominio o correo por línea. Un dominio incluye sus subdominios; # = comentario.
+          <textarea name="blocked_senders" defaultValue={settings.blocked_senders} rows={10} className="input mt-1 font-mono text-xs" />
+          <span className="mt-1 block text-xs text-slate-500">
+            Sus correos no se guardan ni crean tickets. Además, un correo nuevo con texto de “cancelar suscripción” que no parezca
+            una solicitud tampoco abre ticket.
+          </span>
+        </label>
         <div className="flex flex-wrap items-center gap-6 text-sm">
           <label className="flex items-center gap-2">
             Días hábiles para correo de espera
             <input name="sla_business_days" type="number" min={1} max={60} defaultValue={settings.sla_business_days} className="input w-20" />
           </label>
           <label className="flex items-center gap-2">
-            Aplicar SLA a tickets que vencen desde
-            <input name="sla_start_date" type="date" defaultValue={settings.sla_start_date} className="input w-40" />
+            Ventana de actividad (días)
+            <input name="sla_lookback_days" type="number" min={7} max={365} defaultValue={settings.sla_lookback_days} className="input w-20" />
           </label>
           <label className="flex items-center gap-2">
-            <input type="checkbox" name="sla_auto_send" defaultChecked={settings.sla_auto_send} /> Enviar automáticamente
-          </label>
-          <label className="flex items-center gap-2">
-            <input type="checkbox" name="sla_skip_angry" defaultChecked={settings.sla_skip_angry} /> No enviar automático a clientes molestos
+            <input type="checkbox" name="sla_skip_angry" defaultChecked={settings.sla_skip_angry} /> Excluir clientes molestos de la aprobación masiva
           </label>
         </div>
         <p className="text-xs text-slate-500">
-          Cambiar los días hábiles aplica a tickets nuevos; los existentes conservan su fecha de vencimiento. Los tickets
-          que vencieron antes de la fecha de inicio (histórico) nunca reciben correo de espera automático.
+          Cambiar los días hábiles aplica a tickets nuevos; los existentes conservan su fecha de vencimiento. Solo entran a la
+          cola los tickets sin entrega cuyo último mensaje es del cliente y tuvo actividad dentro de la ventana. El correo de espera nunca se envía solo:
+          los vencidos aparecen en la vista “Correo de espera por aprobar” y un agente decide.
         </p>
         <button className="btn-primary" disabled={!isAdmin}>Guardar</button>
       </form>

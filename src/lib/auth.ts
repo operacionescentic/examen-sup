@@ -15,6 +15,7 @@ export async function getAgent(): Promise<Agent | null> {
     .from("allowed_users")
     .select("email, name, role")
     .eq("email", email)
+    .in("role", ["admin", "agent"]) // 'consulta' solo usa /api/consulta
     .maybeSingle();
   return (row as Agent) ?? null;
 }

@@ -136,3 +136,22 @@ export function formatDateEs(date: string | Date): string {
   const d = parse(s);
   return d.toLocaleDateString("es-CO", { timeZone: "UTC", day: "numeric", month: "long", year: "numeric" });
 }
+
+/**
+ * Fecha límite D tal que una solicitud hecha el día D o antes lleva al menos `n` días hábiles
+ * hasta `end` (inclusive), según businessDaysBetween.
+ */
+export function subBusinessDays(end: string, n: number): string {
+  let d = parse(end);
+  let count = 0;
+  while (count < n) {
+    if (isBusinessDay(fmt(d))) count++;
+    d = addDays(d, -1);
+  }
+  return fmt(d);
+}
+
+/** Día calendario siguiente ("YYYY-MM-DD"). */
+export function nextDay(date: string): string {
+  return fmt(addDays(parse(date), 1));
+}

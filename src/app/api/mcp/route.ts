@@ -4,7 +4,7 @@ import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/secret";
 import { db } from "@/lib/supabase/admin";
 import { FILTERS, getTicketDetail, listTickets, type FilterKey } from "@/lib/tickets";
-import { getSettings } from "@/lib/settings";
+import { getSettings, lookbackSince } from "@/lib/settings";
 import { listTemplates } from "@/lib/templates";
 import { stripQuoted } from "@/lib/mail/parse";
 import { businessDaysBetween, formatDateEs, toBogotaDate, todayBogota } from "@/lib/business-days";
@@ -23,6 +23,7 @@ const prompt = (t: string) => ({ messages: [{ role: "user" as const, content: { 
 
 async function pendingCounts() {
   const today = todayBogota();
+  const since = lookbackSince((await getSettings()).sla_lookback_days);
   const [untriaged, unclassified, angry, unanswered, overdue] = await Promise.all([
     db().from("tickets").select("id", { count: "exact", head: true }).eq("imported", true).is("triaged_at", null),
     db()
@@ -38,13 +39,14 @@ async function pendingCounts() {
       .neq("sentiment", "neutral")
       .eq("needs_attention", true)
       .in("status", ["abierto", "en_proceso"]),
-    db().from("tickets").select("id", { count: "exact", head: true }).eq("needs_attention", true).in("status", ["abierto", "en_proceso"]),
+    db().from("tickets").select("id", { count: "exact", head: true }).eq("needs_attention", true).neq("status", "cerrado"),
     db()
       .from("tickets")
       .select("id", { count: "exact", head: true })
       .in("status", ["abierto", "en_proceso"])
       .is("delivered_at", null)
-      .lte("due_date", today),
+      .lte("due_date", today)
+      .gte("last_message_at", since),
   ]);
   return {
     importados_sin_triage: untriaged.count ?? 0,

@@ -1,6 +1,6 @@
 import "server-only";
 import { db } from "@/lib/supabase/admin";
-import { stripQuoted } from "@/lib/mail/parse";
+import { compactBody } from "@/lib/mail/parse";
 import { businessDaysBetween, formatDateEs, toBogotaDate, todayBogota } from "@/lib/business-days";
 import type { Settings } from "@/lib/settings";
 import type { Message, Ticket } from "@/lib/types";
@@ -35,10 +35,10 @@ export function transcript(ctx: ThreadContext, opts: { last?: number; maxChars?:
     .map((m) => {
       const who = m.direction === "in" ? `cliente ${m.from_email}` : `nosotros (${m.from_email})`;
       const files = ctx.files.get(m.id) ?? [];
-      return `<correo de="${attr(who)}" fecha="${m.sent_at}" asunto="${attr(m.subject)}"${m.is_auto ? ' automatico="si"' : ""}${
+      return `<correo de="${attr(who)}" fecha="${m.sent_at.slice(0, 16)}" asunto="${attr(m.subject)}"${m.is_auto ? ' automatico="si"' : ""}${
         files.length ? ` adjuntos="${attr(files.join(", "))}"` : ""
       }>
-${stripQuoted(m.text_body).slice(0, maxChars)}
+${compactBody(m.text_body).slice(0, maxChars) || "(sin texto: probablemente solo imágenes)"}
 </correo>`;
     })
     .join("\n\n");
